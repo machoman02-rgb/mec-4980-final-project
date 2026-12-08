@@ -41,10 +41,17 @@ const unsigned long signalTimeout = 100000;  // us: stop if CH2 signal is lost
 float currentSpeed = 0;                  // signed steps/sec (actual)
 unsigned long lastUpdateTime = 0;
 
-// ===== BACK-OFF settings =====
-enum Mode { RC_CONTROL, BACKING_OFF };
-Mode mode = RC_CONTROL;
+// ===== Modes =====
+enum Mode { HOMING, RC_CONTROL, BACKING_OFF };
+Mode mode = HOMING;                      // start by homing before RC control
 
+// ===== HOMING settings =====
+const float homingSpeed    = 400;        // steps/sec driving in the negative direction
+const long  homingMaxSteps = 30000;      // safety: give up if the switch isn't found by then
+bool homingHighTiming = false;           // switch must stay HIGH for debounceMs to count
+unsigned long homingHighSince = 0;
+
+// ===== BACK-OFF settings =====
 const long  backoffSteps = 200;          // steps to back away from the switch
 const float backoffSpeed = 500;          // steps/sec during back-off
 const int   defaultBackoffDir = -1;      // used only if the switch is hit while stopped
@@ -105,6 +112,7 @@ void setup() {
   stepper.setMaxSpeed(maxFreq);
   stepper.setAcceleration(accel);        // used during the back-off move
   stepper.setMinPulseWidth(5);           // us, increase if your driver needs it
+  stepper.setCurrentPosition(0);
 
   lastUpdateTime = micros();
 }
@@ -125,7 +133,21 @@ void loop() {
   bool limitHit = false;
   bool switchState = digitalRead(limitPin);
 
-  if ((switchState != lastState) && (millis() - lastChange > debounceMs)) {
+  if (mode == HOMING) {
+    // Level-based while homing, so a switch that is already pressed at power-up is caught
+    if (switchState == HIGH) {
+      if (!homingHighTiming) {
+        homingHighTiming = true;
+        homingHighSince = millis();
+      }
+      if (millis() - homingHighSince >= debounceMs) {
+        limitHit = true;
+      }
+    } else {
+      homingHighTiming = false;
+    }
+  }
+  else if ((switchState != lastState) && (millis() - lastChange > debounceMs)) {
     lastChange = millis();
 
     if (switchState == HIGH) {
@@ -134,10 +156,11 @@ void loop() {
   }
   lastState = switchState;
 
-  // ===== BACK-OFF: limit hit -> stop, zero count, start back-off =====
-  if (limitHit && mode == RC_CONTROL) {
+  // ===== Limit hit: stop, zero count, start back-off (homing or normal) =====
+  if (limitHit && (mode == RC_CONTROL || mode == HOMING)) {
     int backoffDir;
-    if (currentSpeed > 0)      backoffDir = -1;   // was moving +, back off in -
+    if (mode == HOMING)        backoffDir = +1;   // homing drives negative, so back off positive
+    else if (currentSpeed > 0) backoffDir = -1;   // was moving +, back off in -
     else if (currentSpeed < 0) backoffDir = +1;   // was moving -, back off in +
     else                       backoffDir = defaultBackoffDir;
 
@@ -153,7 +176,19 @@ void loop() {
   }
 
   // ===== Stepper =====
-  if (mode == BACKING_OFF) {
+  if (mode == HOMING) {
+    // ----- HOMING: drive negative until the limit switch triggers -----
+    stepper.setSpeed(-homingSpeed);
+    stepper.runSpeed();
+
+    if (stepper.currentPosition() < -homingMaxSteps) {   // safety: switch never found
+      Serial.println("Homing failed: limit switch not found");
+      currentSpeed = 0;
+      lastUpdateTime = micros();
+      mode = RC_CONTROL;                                 // hand over (not homed)
+    }
+  }
+  else if (mode == BACKING_OFF) {
     // ----- BACK-OFF: run the move away from the switch -----
     stepper.run();
 
@@ -161,7 +196,7 @@ void loop() {
       stepper.setMaxSpeed(maxFreq);
       currentSpeed = 0;
       lastUpdateTime = micros();
-      mode = RC_CONTROL;
+      mode = RC_CONTROL;                           // FS-iA6 takes over from here
     }
   }
   else {
@@ -195,7 +230,7 @@ void loop() {
       }
     }
 
-    // ----- FAR-END DECELERATION: ramp down past count 23000 (moving away) -----
+    // ----- FAR-END DECELERATION: ramp down past farSlowStart (moving away) -----
     if (homed && targetSpeed != 0 && (targetSpeed * awayDir) > 0) {  // moving away from switch
       float distFromSwitch = (float)(stepper.currentPosition() * awayDir);
 
